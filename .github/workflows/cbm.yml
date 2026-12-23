@@ -1,0 +1,77 @@
+name: Update CBM RSS Feed
+
+on:
+  schedule:
+    # 每天仰光时间 09:00 和 21:00 (UTC 02:30 / 14:30) 各运行一次
+    - cron: '30 2,14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-rss:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pypdf
+        run: pip install pypdf
+
+      # SHA-256 repository: fetch script and commit feed via GitHub API
+      # instead of actions/checkout (see rss.yml).
+      - name: Fetch scraper
+        run: |
+          curl -fsSL -o scraper.py \
+            https://raw.githubusercontent.com/${{ github.repository }}/main/scraper.py
+
+      - name: Run CBM scraper
+        run: python scraper.py
+
+      - name: Commit updated RSS via API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python - <<'PY'
+          import base64, json, os, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          path = "docs/rss.xml"
+          api = f"https://api.github.com/repos/{repo}/contents/{path}"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+          def call(method, url, payload=None):
+              req = urllib.request.Request(
+                  url, method=method, headers=headers,
+                  data=json.dumps(payload).encode() if payload else None)
+              with urllib.request.urlopen(req) as resp:
+                  return json.load(resp)
+
+          new_content = open(path, "rb").read()
+          try:
+              current = call("GET", api + "?ref=main")
+              sha = current["sha"]
+              old_content = base64.b64decode(current["content"])
+          except Exception:
+              sha, old_content = None, None
+          if old_content == new_content:
+              print(path, "unchanged, nothing to commit.")
+          else:
+              payload = {
+                  "message": f"Update {path}",
+                  "content": base64.b64encode(new_content).decode(),
+                  "branch": "main",
+              }
+              if sha:
+                  payload["sha"] = sha
+              result = call("PUT", api, payload)
+              print(path, "committed:", result["commit"]["sha"])
+          PY
